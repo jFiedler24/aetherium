@@ -23,6 +23,8 @@ list](docs/images/log-follower.png)
   onto directories (or the background) to move them remotely via SFTP rename,
   with drop-target highlighting and auto-expanding folders; dragging OS files in
   uploads them. The **≡** button toggles a details column with file sizes.
+  The tree stays visible and usable while following a log, with an always-visible
+  draggable scrollbar.
 - **Tool log** (Logs tab) — every connection event and failure collected in one
   place with timestamps: connect/disconnect, authentication and SFTP errors
   (e.g. permission denied), upload/download/rename results, tail failures.
@@ -56,6 +58,9 @@ list](docs/images/log-follower.png)
   `~/.config/aetherium/log_highlight.toml` (`[[rule]] pattern/color/bold`); the
   embedded default is adapted from the MIT-licensed
   [vscode-logfile-highlighter](https://github.com/emilast/LogFileHighlighter).
+- **Optional AI/script API** — the localhost REST integration is off by default.
+  Start with `--api` or `AETHERIUM_API=1` to enable it; explicitly setting
+  `AETHERIUM_API_PORT` also opts in. The bearer token is created only when enabled.
 - **Profile manager** — saved connections (name, host, port, user, auth) persisted as
   TOML at `~/.config/aetherium/profiles.toml`. Add / edit / delete / connect from the UI.
 - **Recent sessions** — last 10 connections (`user@host`, relative time) in the sidebar,

@@ -71,3 +71,23 @@ per-source content capped at 512 KiB.
 **Covers:** feat~rest-log-collection~1
 
 **Needs:** impl, utest
+
+## feat~rest-api-opt-in~1
+
+The REST integration shall be available on explicit request without
+opening a local HTTP listener during ordinary SSH/SFTP use.
+
+**Covers:** creq~rest-api-only-when-requested~1
+
+**Needs:** req, impl
+
+## req~rest-api-disabled-by-default~1
+
+Startup shall create neither the REST listener nor its bearer token unless
+the user passes `--api`, sets `AETHERIUM_API=1` (or `true`), or explicitly
+sets `AETHERIUM_API_PORT`. Disabling the API shall not affect terminal,
+file-tree, or log-follow functionality.
+
+**Covers:** feat~rest-api-opt-in~1
+
+**Needs:** impl, utest

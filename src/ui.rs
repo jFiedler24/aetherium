@@ -2,43 +2,60 @@
 //! remote file tree), the terminal canvas, and a status bar.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Direction;
-use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
-    App, Bounds, BorderStyle, ClipboardItem, Context, CursorStyle, DispatchPhase, DragMoveEvent,
-    Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle,
+    canvas, div, fill, font, outline, point, prelude::*, px, radians, rgb, size, svg, App,
+    BorderStyle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, DragMoveEvent, Entity,
+    ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
     ScrollWheelEvent, ShapedLine, SharedString, TextRun, Transformation, UnderlineStyle, Window,
-    canvas, div, fill, font, outline, point, prelude::*, px, radians, rgb, size, svg,
 };
 use parking_lot::Mutex;
 
+use crate::api::{self, ApiRequest, Responder as ApiResponder};
 use crate::assets;
-use crate::collect::{self, CollectSource, COLLECT_JOB_TIMEOUT_SECS, COLLECT_MAX_BYTES, COLLECT_STEP_TIMEOUT_SECS};
+use crate::collect::{
+    self, CollectSource, COLLECT_JOB_TIMEOUT_SECS, COLLECT_MAX_BYTES, COLLECT_STEP_TIMEOUT_SECS,
+};
 use crate::history::HistoryStore;
 use crate::log_highlight::LogHighlighter;
 use crate::profiles::{AuthMethod, Profile, ProfileStore};
-use crate::recents::{RecentEntry, RecentStore, now_unix, relative_time};
+use crate::recents::{now_unix, relative_time, RecentEntry, RecentStore};
 use crate::session::{
     Command as SessionCommand, Event as SessionEvent, FileEntry, SessionHandle, TempDownloadCache,
 };
 use crate::terminal_model::TerminalModel;
 use crate::text_field::{Backtab, Tab, TextField};
 use crate::theme;
-use crate::api::{self, ApiRequest, Responder as ApiResponder};
 
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 /// Line height tracks the (zoomable) font size with this ratio.
 const TERMINAL_LINE_HEIGHT_RATIO: f32 = 1.35;
 const HEADER_HEIGHT: f32 = 38.0;
 const STATUSBAR_HEIGHT: f32 = 24.0;
+const TREE_SCROLLBAR_WIDTH: f32 = 12.0;
+const TREE_SCROLLBAR_MIN_THUMB: f32 = 32.0;
+
+fn scrollbar_thumb_geometry(viewport: f32, max_offset: f32, offset: f32) -> (f32, f32) {
+    if viewport <= 0. {
+        return (0., 0.);
+    }
+    if max_offset <= 0. {
+        return (viewport, 0.);
+    }
+    let thumb_height = (viewport * viewport / (viewport + max_offset))
+        .clamp(TREE_SCROLLBAR_MIN_THUMB.min(viewport), viewport);
+    let thumb_top = (-offset / max_offset).clamp(0., 1.) * (viewport - thumb_height);
+    (thumb_height, thumb_top)
+}
 
 /// Connection lifecycle shown in header/status bar.
 #[derive(Clone, PartialEq)]
@@ -116,10 +133,12 @@ fn merge_tree_entries(entries: Vec<FileEntry>, previous: Option<Vec<TreeNode>>) 
     }
     // Directories first, then alphabetical.
     entries.sort_by(|a, b| {
-        b.entry
-            .is_dir
-            .cmp(&a.entry.is_dir)
-            .then_with(|| a.entry.name.to_lowercase().cmp(&b.entry.name.to_lowercase()))
+        b.entry.is_dir.cmp(&a.entry.is_dir).then_with(|| {
+            a.entry
+                .name
+                .to_lowercase()
+                .cmp(&b.entry.name.to_lowercase())
+        })
     });
     entries
 }
@@ -586,7 +605,8 @@ impl LogView {
 
 /// Per-frame painting data for a log tab's overlays, built on the UI thread
 /// and passed into the canvas prepaint.
-struct LogOverlay {    /// Search-match char ranges per alacritty line index.
+struct LogOverlay {
+    /// Search-match char ranges per alacritty line index.
     matches: std::collections::HashMap<i32, Vec<(usize, usize)>>,
     /// The active match gets a stronger background.
     current: Option<(i32, (usize, usize))>,
@@ -647,9 +667,7 @@ enum ApiWait {
         deadline: std::time::Instant,
     },
     /// One step of a `/logs/collect` job; the job itself holds the reply.
-    CollectStep {
-        deadline: std::time::Instant,
-    },
+    CollectStep { deadline: std::time::Instant },
 }
 
 /// A `POST /logs/collect` job in progress: sources run one at a time over
@@ -765,9 +783,7 @@ struct RemoteEdit {
     watch_error_reported: bool,
 }
 
-fn remote_edit_metadata(
-    local: &std::path::Path,
-) -> std::io::Result<(std::time::SystemTime, u64)> {
+fn remote_edit_metadata(local: &std::path::Path) -> std::io::Result<(std::time::SystemTime, u64)> {
     let metadata = std::fs::metadata(local)?;
     Ok((metadata.modified()?, metadata.len()))
 }
@@ -881,10 +897,12 @@ pub struct RootView {
     /// The tool's own log (connection issues, transfer errors, …).
     logs: Vec<LogEntry>,
     log_scroll: ScrollHandle,
-    /// Scroll position of the active tab's file tree. Without a tracked
-    /// handle gpui wires no wheel handler onto the `overflow_scroll`
+    /// Scroll position of the active file tree, including a log tab's parent.
+    /// Without a tracked handle gpui wires no wheel handler onto the `overflow_scroll`
     /// container, so a tree taller than its panel could never scroll.
     tree_scroll: ScrollHandle,
+    /// Mouse position and scroll offset at the start of a thumb drag.
+    tree_scroll_drag: Option<(Pixels, Pixels)>,
     /// Set when new log entries arrived (or the tab was opened); the log
     /// list scrolls to the bottom on the next render.
     logs_scroll_pending: bool,
@@ -941,8 +959,7 @@ impl UiSettings {
 
     fn load() -> Self {
         let mut settings = Self::defaults();
-        let Ok(text) = std::fs::read_to_string(crate::crypto::config_dir().join("ui.toml"))
-        else {
+        let Ok(text) = std::fs::read_to_string(crate::crypto::config_dir().join("ui.toml")) else {
             return settings;
         };
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
@@ -978,8 +995,7 @@ impl RootView {
         api_rx: std::sync::mpsc::Receiver<ApiRequest>,
         api_info: Option<api::ApiInfo>,
     ) -> Self {
-        let (terminal_wake_tx, terminal_wake_rx) =
-            tokio::sync::mpsc::unbounded_channel::<()>();
+        let (terminal_wake_tx, terminal_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let store = ProfileStore::load();
         let ui_settings = UiSettings::load();
         // Pre-select the first profile so Connect works with one click.
@@ -1022,6 +1038,7 @@ impl RootView {
             logs: Vec::new(),
             log_scroll: ScrollHandle::default(),
             tree_scroll: ScrollHandle::default(),
+            tree_scroll_drag: None,
             logs_scroll_pending: false,
             terminal_wake_tx,
             temp_download_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1067,6 +1084,25 @@ impl RootView {
         self.tabs.get_mut(active)
     }
 
+    // [impl->feat~usable-file-tree~1]
+    // [impl->req~log-parent-file-tree~1]
+    fn active_file_tab_index(&self) -> Option<usize> {
+        let active = self.tabs.get(self.active)?;
+        match &active.kind {
+            TabKind::Shell => Some(self.active),
+            TabKind::Log { parent_id, .. } => self.tab_index_by_id(*parent_id),
+        }
+    }
+
+    fn active_file_tab(&self) -> Option<&SessionTab> {
+        self.tabs.get(self.active_file_tab_index()?)
+    }
+
+    fn active_file_tab_mut(&mut self) -> Option<&mut SessionTab> {
+        let index = self.active_file_tab_index()?;
+        self.tabs.get_mut(index)
+    }
+
     fn tab_index_by_id(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }
@@ -1099,8 +1135,8 @@ impl RootView {
                     let active = this.active;
                     if let Some(tab) = this.tabs.get_mut(active) {
                         if let Some(geometry) = *tab.geometry.lock() {
-                            let cols =
-                                (f32::from(geometry.bounds.size.width) / f32::from(geometry.cell_width))
+                            let cols = (f32::from(geometry.bounds.size.width)
+                                / f32::from(geometry.cell_width))
                                     .floor() as usize;
                             let rows = (f32::from(geometry.bounds.size.height)
                                 / f32::from(geometry.line_height))
@@ -1112,11 +1148,7 @@ impl RootView {
                             }
                         }
                     }
-                    if this
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.terminal.take_dirty())
-                    {
+                    if this.tabs.iter().any(|tab| tab.terminal.take_dirty()) {
                         // New output invalidates log search/filter caches.
                         for tab in &mut this.tabs {
                             if let Some(view) = tab.log_view.as_mut() {
@@ -1184,7 +1216,7 @@ impl RootView {
             return;
         }
         self.last_tree_refresh = std::time::Instant::now();
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         if tab.state != ConnState::Connected {
@@ -1301,7 +1333,11 @@ impl RootView {
                 );
                 log::info!("connect: {label} connected (home: {})", home_dir.display());
             }
-            SessionEvent::DirListing { session_id, path, entries } => {
+            SessionEvent::DirListing {
+                session_id,
+                path,
+                entries,
+            } => {
                 let tab = &mut self.tabs[index];
                 // A listing from a previous session must not land in the
                 // freshly connected tree.
@@ -1357,8 +1393,20 @@ impl RootView {
                 let tab_label = Self::tab_log_label(&self.tabs[index]);
                 self.log(LogLevel::Info, format!("{tab_label}: {label}"));
             }
-            SessionEvent::TransferProgress { label, done_bytes, total_bytes, bytes_per_second, eta_seconds } => {
-                self.tabs[index].transfer = Some((label, done_bytes, total_bytes, bytes_per_second, eta_seconds));
+            SessionEvent::TransferProgress {
+                label,
+                done_bytes,
+                total_bytes,
+                bytes_per_second,
+                eta_seconds,
+            } => {
+                self.tabs[index].transfer = Some((
+                    label,
+                    done_bytes,
+                    total_bytes,
+                    bytes_per_second,
+                    eta_seconds,
+                ));
             }
             SessionEvent::TransferDone { label } => {
                 let tab = &mut self.tabs[index];
@@ -1461,7 +1509,11 @@ impl RootView {
                     format!("{tab_label}: created something in {}", parent.display()),
                 );
             }
-            SessionEvent::StatModeDone { session_id: _, path, mode } => {
+            SessionEvent::StatModeDone {
+                session_id: _,
+                path,
+                mode,
+            } => {
                 // Answer the chmod dialog's initial stat; ignore stray
                 // replies when the dialog is already gone.
                 if let Some(dialog) = &mut self.chmod_dialog {
@@ -1481,7 +1533,11 @@ impl RootView {
                     }
                 }
             }
-            SessionEvent::ChmodDone { session_id: _, path, result } => {
+            SessionEvent::ChmodDone {
+                session_id: _,
+                path,
+                result,
+            } => {
                 if self
                     .chmod_dialog
                     .as_ref()
@@ -1579,7 +1635,10 @@ impl RootView {
                 // The tail channels die with the connection; mark the log
                 // tabs that rode on it.
                 for child in &mut self.tabs {
-                    if let TabKind::Log { parent_id, ended, .. } = &mut child.kind {
+                    if let TabKind::Log {
+                        parent_id, ended, ..
+                    } = &mut child.kind
+                    {
                         if *parent_id == tab_id && !*ended {
                             *ended = true;
                             child.status = "session closed".to_string();
@@ -1630,30 +1689,24 @@ impl RootView {
                 if session_id != self.tabs[index].session_id {
                     return;
                 }
-                log::info!("drag-out: staged {} (session {session_id})", remote.display());
+                log::info!(
+                    "drag-out: staged {} (session {session_id})",
+                    remote.display()
+                );
                 self.tabs[index].status = format!("staged {} for drag-out", remote.display());
                 // An editor request ("Edit locally" / "Open in VS Code") is
                 // satisfied by the same staging download; the file is now
                 // watched for writes.
-                if let Some(position) = self
-                    .pending_editor_open
-                    .iter()
-                    .position(|pending| pending.session_id == session_id && pending.remote == remote)
-                {
+                if let Some(position) = self.pending_editor_open.iter().position(|pending| {
+                    pending.session_id == session_id && pending.remote == remote
+                }) {
                     let pending = self.pending_editor_open.remove(position);
                     let target = self.tabs[index]
                         .profile
                         .as_ref()
                         .map(|profile| profile.summary())
                         .unwrap_or_default();
-                    self.begin_remote_edit(
-                        session_id,
-                        remote,
-                        local,
-                        target,
-                        pending.editor,
-                        cx,
-                    );
+                    self.begin_remote_edit(session_id, remote, local, target, pending.editor, cx);
                 }
             }
             // [impl->req~remote-edit-diagnostics~1]
@@ -1662,12 +1715,12 @@ impl RootView {
                 remote,
                 message,
             } => {
-                let editor_requested = self.pending_editor_open.iter().any(|pending| {
-                    pending.session_id == session_id && pending.remote == remote
-                });
-                self.pending_editor_open.retain(|pending| {
-                    pending.session_id != session_id || pending.remote != remote
-                });
+                let editor_requested = self
+                    .pending_editor_open
+                    .iter()
+                    .any(|pending| pending.session_id == session_id && pending.remote == remote);
+                self.pending_editor_open
+                    .retain(|pending| pending.session_id != session_id || pending.remote != remote);
                 let message = if editor_requested {
                     format!("edit: staging {} failed: {message}", remote.display())
                 } else {
@@ -1686,8 +1739,12 @@ impl RootView {
                 self.log(LogLevel::Error, format!("{label}: {message}"));
             }
             // REST API replies: route to the waiting HTTP request by id.
-            SessionEvent::ApiExecDone { req_id, stdout, stderr, exit_status } => {
-                match self.api_pending.remove(&req_id) {
+            SessionEvent::ApiExecDone {
+                req_id,
+                stdout,
+                stderr,
+                exit_status,
+            } => match self.api_pending.remove(&req_id) {
                     Some(ApiWait::Exec { reply, .. }) => {
                         let mut value = serde_json::json!({
                             "ok": true,
@@ -1697,13 +1754,15 @@ impl RootView {
                         });
                         if std::str::from_utf8(&stdout).is_err() {
                             use base64::Engine as _;
-                            value["stdout_base64"] =
-                                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&stdout));
+                        value["stdout_base64"] = serde_json::Value::String(
+                            base64::engine::general_purpose::STANDARD.encode(&stdout),
+                        );
                         }
                         if std::str::from_utf8(&stderr).is_err() {
                             use base64::Engine as _;
-                            value["stderr_base64"] =
-                                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&stderr));
+                        value["stderr_base64"] = serde_json::Value::String(
+                            base64::engine::general_purpose::STANDARD.encode(&stderr),
+                        );
                         }
                         let _ = reply.send(value);
                     }
@@ -1711,8 +1770,7 @@ impl RootView {
                         self.collect_step_done(stdout, stderr, exit_status);
                     }
                     _ => {}
-                }
-            }
+            },
             SessionEvent::ApiListDone { req_id, result } => {
                 if let Some(ApiWait::List { reply, .. }) = self.api_pending.remove(&req_id) {
                     let value = match result {
@@ -1753,7 +1811,9 @@ impl RootView {
                                     "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
                                 })
                             }
-                            Err(err) => serde_json::json!({"ok": false, "error": format!("reading {}: {err}", local.display())}),
+                            Err(err) => {
+                                serde_json::json!({"ok": false, "error": format!("reading {}: {err}", local.display())})
+                            }
                         },
                         Err(message) => serde_json::json!({"ok": false, "error": message}),
                     };
@@ -1783,7 +1843,10 @@ impl RootView {
             self.open_new_profile_form(window, cx);
             return;
         }
-        let Some(profile) = self.selected.and_then(|i| self.store.profiles.get(i)).cloned()
+        let Some(profile) = self
+            .selected
+            .and_then(|i| self.store.profiles.get(i))
+            .cloned()
         else {
             self.status = "select a profile first".into();
             cx.notify();
@@ -1801,7 +1864,10 @@ impl RootView {
             let editing = self.store.profiles.iter().position(|p| {
                 p.host == profile.host && p.port == profile.port && p.username == profile.username
             });
-            log::info!("connect: {} needs credentials, opening the form", profile.summary());
+            log::info!(
+                "connect: {} needs credentials, opening the form",
+                profile.summary()
+            );
             self.status = format!("enter credentials for {}", profile.summary());
             self.form = Some(ProfileForm::from_profile(editing, &profile, cx));
             self.focus_first_form_field(window, cx);
@@ -1856,18 +1922,18 @@ impl RootView {
     }
 
     /// Open a new read-only tab that follows a remote file via `tail -f`,
-    /// running on the active (parent) tab's connection.
+    /// running on the active file tree's shell connection.
 // [impl->feat~log-follow-view~1]
     fn open_log_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let connected = self
-            .active_tab()
-            .is_some_and(|tab| tab.state == ConnState::Connected && !tab.is_log());
+            .active_file_tab()
+            .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "connect a shell tab before tailing a file".into();
             cx.notify();
             return;
         }
-        let parent_index = self.active;
+        let parent_index = self.active_file_tab_index().expect("checked above");
         let id = self.alloc_tab_id();
         let terminal = TerminalModel::new(80, 24);
         terminal.set_wake_channel(Some(self.terminal_wake_tx.clone()));
@@ -1915,6 +1981,7 @@ impl RootView {
         };
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.sidebar_tab = SidebarTab::Files;
         self.context_menu = None;
         cx.notify();
     }
@@ -2011,13 +2078,20 @@ impl RootView {
                         })
                     })
                     .collect();
-                Self::api_ok(reply, serde_json::json!({"ok": true, "profiles": profiles, "tabs": tabs}));
+                Self::api_ok(
+                    reply,
+                    serde_json::json!({"ok": true, "profiles": profiles, "tabs": tabs}),
+                );
             }
             ApiRequest::OpenSession { target, reply } => match self.api_open_session(&target, cx) {
                 Ok(()) => Self::api_ok(reply, serde_json::json!({"ok": true})),
                 Err(message) => Self::api_err(reply, message),
             },
-            ApiRequest::OpenLog { target, path, reply } => {
+            ApiRequest::OpenLog {
+                target,
+                path,
+                reply,
+            } => {
                 if let Some(index) = self.connected_tab_for(&target) {
                     self.activate_tab(index, cx);
                     self.open_log_tab(PathBuf::from(&path), cx);
@@ -2038,9 +2112,17 @@ impl RootView {
                     }
                 }
             }
-            ApiRequest::Exec { target, command, timeout_secs, reply } => {
+            ApiRequest::Exec {
+                target,
+                command,
+                timeout_secs,
+                reply,
+            } => {
                 let Some(index) = self.connected_tab_for(&target) else {
-                    Self::api_err(reply, format!("no connected session for '{target}' — POST /sessions first"));
+                    Self::api_err(
+                        reply,
+                        format!("no connected session for '{target}' — POST /sessions first"),
+                    );
                     return;
                 };
                 let req_id = self.next_api_req;
@@ -2049,7 +2131,8 @@ impl RootView {
                     req_id,
                     ApiWait::Exec {
                         reply,
-                        deadline: std::time::Instant::now() + Duration::from_secs(timeout_secs + 10),
+                        deadline: std::time::Instant::now()
+                            + Duration::from_secs(timeout_secs + 10),
                     },
                 );
                 self.tabs[index]
@@ -2058,9 +2141,16 @@ impl RootView {
                     .expect("shell tab has a session")
                     .send(SessionCommand::ApiExec { req_id, command });
             }
-            ApiRequest::ListFiles { target, path, reply } => {
+            ApiRequest::ListFiles {
+                target,
+                path,
+                reply,
+            } => {
                 let Some(index) = self.connected_tab_for(&target) else {
-                    Self::api_err(reply, format!("no connected session for '{target}' — POST /sessions first"));
+                    Self::api_err(
+                        reply,
+                        format!("no connected session for '{target}' — POST /sessions first"),
+                    );
                     return;
                 };
                 let req_id = self.next_api_req;
@@ -2076,11 +2166,21 @@ impl RootView {
                     .session
                     .as_ref()
                     .expect("shell tab has a session")
-                    .send(SessionCommand::ApiList { req_id, path: PathBuf::from(path) });
+                    .send(SessionCommand::ApiList {
+                        req_id,
+                        path: PathBuf::from(path),
+                    });
             }
-            ApiRequest::DownloadFile { target, path, reply } => {
+            ApiRequest::DownloadFile {
+                target,
+                path,
+                reply,
+            } => {
                 let Some(index) = self.connected_tab_for(&target) else {
-                    Self::api_err(reply, format!("no connected session for '{target}' — POST /sessions first"));
+                    Self::api_err(
+                        reply,
+                        format!("no connected session for '{target}' — POST /sessions first"),
+                    );
                     return;
                 };
                 let req_id = self.next_api_req;
@@ -2096,16 +2196,31 @@ impl RootView {
                     .session
                     .as_ref()
                     .expect("shell tab has a session")
-                    .send(SessionCommand::ApiDownload { req_id, remote: path });
+                    .send(SessionCommand::ApiDownload {
+                        req_id,
+                        remote: path,
+                    });
             }
-            ApiRequest::UploadFile { target, path, content, reply } => {
+            ApiRequest::UploadFile {
+                target,
+                path,
+                content,
+                reply,
+            } => {
                 let Some(index) = self.connected_tab_for(&target) else {
-                    Self::api_err(reply, format!("no connected session for '{target}' — POST /sessions first"));
+                    Self::api_err(
+                        reply,
+                        format!("no connected session for '{target}' — POST /sessions first"),
+                    );
                     return;
                 };
                 // Stage the content into a temp file; the backend streams it.
                 let temp_dir = std::env::temp_dir().join("aetherium").join("api-upload");
-                let staged = temp_dir.join(format!("{}-{}", uuid::Uuid::new_v4(), path.replace('/', "_")));
+                let staged = temp_dir.join(format!(
+                    "{}-{}",
+                    uuid::Uuid::new_v4(),
+                    path.replace('/', "_")
+                ));
                 let write = std::fs::create_dir_all(&temp_dir)
                     .and_then(|()| std::fs::write(&staged, &content));
                 if let Err(err) = write {
@@ -2138,7 +2253,10 @@ impl RootView {
                     return;
                 }
                 if self.connected_tab_for(&target).is_none() {
-                    Self::api_err(reply, format!("no connected session for '{target}' — POST /sessions first"));
+                    Self::api_err(
+                        reply,
+                        format!("no connected session for '{target}' — POST /sessions first"),
+                    );
                     return;
                 }
                 let mut pending: std::collections::VecDeque<CollectSource> =
@@ -2174,7 +2292,10 @@ impl RootView {
             let job = self.api_collect.take().expect("checked above");
             Self::api_err(
                 job.reply,
-                format!("session for '{}' disconnected during collection", job.target),
+                format!(
+                    "session for '{}' disconnected during collection",
+                    job.target
+                ),
             );
             return;
         };
@@ -2200,12 +2321,7 @@ impl RootView {
     /// Fold one finished source into the collect job and either queue the
     /// next source or answer the waiting HTTP request.
     // [impl->req~configurable-log-sources~1]
-    fn collect_step_done(
-        &mut self,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-        exit_status: Option<u32>,
-    ) {
+    fn collect_step_done(&mut self, stdout: Vec<u8>, stderr: Vec<u8>, exit_status: Option<u32>) {
         let Some(mut job) = self.api_collect.take() else {
             return;
         };
@@ -2236,7 +2352,10 @@ impl RootView {
             self.api_collect = Some(job);
             self.issue_collect_step();
         } else {
-            Self::api_ok(job.reply, serde_json::json!({"ok": true, "sources": job.outcomes}));
+            Self::api_ok(
+                job.reply,
+                serde_json::json!({"ok": true, "sources": job.outcomes}),
+            );
         }
     }
 
@@ -2271,7 +2390,10 @@ impl RootView {
         if let Some(pending) = &self.api_pending_log {
             if now >= pending.deadline {
                 let pending = self.api_pending_log.take().expect("checked above");
-                Self::api_err(pending.reply, format!("session for '{}' did not connect in time", pending.target));
+                Self::api_err(
+                    pending.reply,
+                    format!("session for '{}' did not connect in time", pending.target),
+                );
             } else if let Some(index) = self.connected_tab_for(&pending.target) {
                 let pending = self.api_pending_log.take().expect("checked above");
                 self.activate_tab(index, cx);
@@ -2292,6 +2414,10 @@ impl RootView {
         self.tree_editor = None;
         self.tree_drag_target = None;
         self.tree_dragging = None;
+        self.tree_scroll_drag = None;
+        if self.tabs[index].is_log() {
+            self.sidebar_tab = SidebarTab::Files;
+        }
         let tab = &mut self.tabs[index];
         tab.terminal_focus_pending = true;
         if let Some(view) = tab.log_view.as_mut() {
@@ -2352,12 +2478,7 @@ impl RootView {
         } else {
             let (min_line0, screen) = tab.terminal.grid_bounds();
             let history = (-min_line0).max(0);
-            let d_cur = tab
-                .terminal
-                .term
-                .lock()
-                .renderable_content()
-                .display_offset as i32;
+            let d_cur = tab.terminal.term.lock().renderable_content().display_offset as i32;
             let d_target = ((screen - 1) - line0).clamp(0, history);
             if d_target != d_cur {
                 tab.terminal
@@ -2553,11 +2674,11 @@ impl RootView {
         {
             // A double click fires twice; don't start a second connect while
             // one for the same profile is already running.
-            if self
-                .tabs
-                .iter()
-                .any(|tab| !tab.is_log() && tab.state == ConnState::Connecting && tab.profile.as_ref().is_some_and(|p| p.name == profile.name))
-            {
+            if self.tabs.iter().any(|tab| {
+                !tab.is_log()
+                    && tab.state == ConnState::Connecting
+                    && tab.profile.as_ref().is_some_and(|p| p.name == profile.name)
+            }) {
                 return;
             }
             self.connect_profile(profile, window, cx);
@@ -2594,7 +2715,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "connect before dropping files to upload".into();
@@ -2607,7 +2728,7 @@ impl RootView {
         // One flag per batch: cancelling aborts every upload queued here.
         let cancel = Arc::new(AtomicBool::new(false));
         {
-            let Some(tab) = self.active_tab() else {
+            let Some(tab) = self.active_file_tab() else {
                 return;
             };
             let Some(session) = tab.session.as_ref() else {
@@ -2622,7 +2743,7 @@ impl RootView {
                 );
             }
         }
-        let tab = self.active_tab_mut().expect("checked above");
+        let tab = self.active_file_tab_mut().expect("checked above");
         tab.transfer_cancel = Some(cancel);
         if !tab.pending_upload_dirs.contains(&remote_dir) {
             tab.pending_upload_dirs.push(remote_dir);
@@ -2633,14 +2754,14 @@ impl RootView {
     /// Download the selected tree path of the active tab into ~/Downloads.
     fn download_selected(&mut self, cx: &mut Context<Self>) {
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "not connected".into();
             cx.notify();
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(remote) = tab.tree_selection.clone() else {
@@ -2651,7 +2772,7 @@ impl RootView {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(session) = tab.session.as_ref() {
             session.download(tab.session_id, remote, cancel.clone());
-            if let Some(tab) = self.active_tab_mut() {
+            if let Some(tab) = self.active_file_tab_mut() {
                 tab.transfer_cancel = Some(cancel);
             }
         }
@@ -2664,14 +2785,14 @@ impl RootView {
     // [impl->feat~folder-zip-download~1]
     fn download_zip_selected(&mut self, cx: &mut Context<Self>) {
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "not connected".into();
             cx.notify();
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(remote) = tab.tree_selection.clone() else {
@@ -2682,7 +2803,7 @@ impl RootView {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(session) = tab.session.as_ref() {
             session.download_zip(tab.session_id, remote, cancel.clone());
-            if let Some(tab) = self.active_tab_mut() {
+            if let Some(tab) = self.active_file_tab_mut() {
                 tab.transfer_cancel = Some(cancel);
             }
         }
@@ -2694,14 +2815,14 @@ impl RootView {
     // [impl->feat~chmod-ui~1]
     fn open_chmod_dialog(&mut self, is_dir: bool, cx: &mut Context<Self>) {
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "not connected".into();
             cx.notify();
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(path) = tab.tree_selection.clone() else {
@@ -2730,16 +2851,11 @@ impl RootView {
             return;
         };
         let perms = perms_from_bits(dialog.bits);
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         if let Some(session) = tab.session.as_ref() {
-            session.chmod(
-                tab.session_id,
-                dialog.path.clone(),
-                perms,
-                dialog.recursive,
-            );
+            session.chmod(tab.session_id, dialog.path.clone(), perms, dialog.recursive);
             self.status = format!(
                 "chmod {} {}{}",
                 format_perms(perms),
@@ -2754,7 +2870,7 @@ impl RootView {
     /// trash), so both the context menu and the Delete key end up here
     /// first, at the confirmation dialog.
     fn ask_delete(&mut self, remote: PathBuf, cx: &mut Context<Self>) {
-        let (connected, root) = match self.active_tab() {
+        let (connected, root) = match self.active_file_tab() {
             Some(tab) => (tab.state == ConnState::Connected, tab.root_path.clone()),
             None => return,
         };
@@ -2764,7 +2880,7 @@ impl RootView {
             return;
         }
         if root.as_ref() == Some(&remote) {
-            if let Some(tab) = self.active_tab_mut() {
+            if let Some(tab) = self.active_file_tab_mut() {
                 tab.status = "refusing to delete the home directory".into();
             }
             cx.notify();
@@ -2780,7 +2896,7 @@ impl RootView {
     /// shortcut): dismisses the dialog and sends the backend command.
     fn delete_remote_confirmed(&mut self, remote: PathBuf, cx: &mut Context<Self>) {
         self.confirm_delete = None;
-        let (session, session_id) = match self.active_tab() {
+        let (session, session_id) = match self.active_file_tab() {
             Some(tab) => (tab.session.clone(), tab.session_id),
             None => return,
         };
@@ -2790,7 +2906,7 @@ impl RootView {
             return;
         };
         session.delete(session_id, remote.clone());
-        if let Some(tab) = self.active_tab_mut() {
+        if let Some(tab) = self.active_file_tab_mut() {
             tab.status = format!("deleting {} …", remote.display());
         }
         cx.notify();
@@ -2819,7 +2935,10 @@ impl RootView {
         }
         self.log(
             LogLevel::Info,
-            format!("{tab_label}: removing stale known_hosts entry for {}", prompt.host),
+            format!(
+                "{tab_label}: removing stale known_hosts entry for {}",
+                prompt.host
+            ),
         );
         cx.notify();
     }
@@ -2833,17 +2952,15 @@ impl RootView {
         cx.notify();
     }
 
-    fn on_delete_entry(
-        &mut self,
-        _: &DeleteEntry,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_delete_entry(&mut self, _: &DeleteEntry, _window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_delete.is_some() {
             // The confirmation is already up; don't stack another.
             return;
         }
-        let Some(remote) = self.active_tab().and_then(|tab| tab.tree_selection.clone()) else {
+        let Some(remote) = self
+            .active_file_tab()
+            .and_then(|tab| tab.tree_selection.clone())
+        else {
             self.status = "select a file in the tree first".into();
             cx.notify();
             return;
@@ -2851,12 +2968,7 @@ impl RootView {
         self.ask_delete(remote, cx);
     }
 
-    fn on_cancel_delete(
-        &mut self,
-        _: &CancelDelete,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_cancel_delete(&mut self, _: &CancelDelete, window: &mut Window, cx: &mut Context<Self>) {
         // Escape: close the inline rename/create editor first; otherwise
         // dismiss the delete confirmation.
         if self.tree_editor.is_some() {
@@ -2885,10 +2997,13 @@ impl RootView {
         }
     }
 
-    /// Focus the active tab's file tree (row clicks do this so the Delete
+    /// Focus the active file tree (row clicks do this so the Delete
     /// key dispatches to the tree rather than whatever had focus before).
     fn focus_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.active_tab().map(|tab| tab.tree_focus_handle.clone()) {
+        if let Some(handle) = self
+            .active_file_tab()
+            .map(|tab| tab.tree_focus_handle.clone())
+        {
             window.focus(&handle, cx);
         }
     }
@@ -2900,9 +3015,7 @@ impl RootView {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        if tab.is_log()
-            || !matches!(tab.state, ConnState::Disconnected | ConnState::Failed)
-        {
+        if tab.is_log() || !matches!(tab.state, ConnState::Disconnected | ConnState::Failed) {
             return;
         }
         let Some(profile) = tab.profile.clone() else {
@@ -2950,7 +3063,7 @@ impl RootView {
         if self.tree_editor.is_some() {
             return;
         }
-        let (parent, name) = match self.active_tab() {
+        let (parent, name) = match self.active_file_tab() {
             Some(tab) => {
                 if tab.state != ConnState::Connected {
                     self.status = "connect before renaming files".into();
@@ -2958,7 +3071,7 @@ impl RootView {
                     return;
                 }
                 if tab.root_path.as_ref() == Some(&path) {
-                    if let Some(tab) = self.active_tab_mut() {
+                    if let Some(tab) = self.active_file_tab_mut() {
                         tab.status = "cannot rename the home directory".into();
                     }
                     cx.notify();
@@ -2998,7 +3111,7 @@ impl RootView {
         if self.tree_editor.is_some() {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         if tab.state != ConnState::Connected {
@@ -3009,7 +3122,7 @@ impl RootView {
         // Parent: the selected directory, the selected file's directory, or
         // the home directory.
         let (root, selection) = (tab.root_path.clone(), tab.tree_selection.clone());
-        let tab_mut = self.active_tab_mut().expect("checked above");
+        let tab_mut = self.active_file_tab_mut().expect("checked above");
         let parent = match selection {
             Some(path) => {
                 let is_dir = find_node(&mut tab_mut.tree, &path)
@@ -3065,7 +3178,7 @@ impl RootView {
             .trim()
             .replace(['\n', '\r'], "");
         self.focus_file_tree(window, cx);
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(session) = tab.session.clone() else {
@@ -3075,7 +3188,7 @@ impl RootView {
         // Remote paths are always POSIX; a backslash would be a literal
         // character in the entry's name on the server, never a separator.
         if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-            if let Some(tab) = self.active_tab_mut() {
+            if let Some(tab) = self.active_file_tab_mut() {
                 tab.status = "invalid name".into();
             }
             cx.notify();
@@ -3089,7 +3202,7 @@ impl RootView {
                 }
                 let from = from.clone();
                 session.rename(session_id, from.clone(), to.clone());
-                if let Some(tab) = self.active_tab_mut() {
+                if let Some(tab) = self.active_file_tab_mut() {
                     tab.status = format!("renaming {} → {} …", from.display(), to.display());
                 }
             }
@@ -3100,7 +3213,7 @@ impl RootView {
                 } else {
                     session.create_file(session_id, path.clone());
                 }
-                if let Some(tab) = self.active_tab_mut() {
+                if let Some(tab) = self.active_file_tab_mut() {
                     tab.status = format!("creating {} …", path.display());
                 }
             }
@@ -3116,16 +3229,14 @@ impl RootView {
         }
     }
 
-    fn on_rename_entry(
-        &mut self,
-        _: &RenameEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_rename_entry(&mut self, _: &RenameEntry, window: &mut Window, cx: &mut Context<Self>) {
         if self.tree_editor.is_some() {
             return;
         }
-        let Some(remote) = self.active_tab().and_then(|tab| tab.tree_selection.clone()) else {
+        let Some(remote) = self
+            .active_file_tab()
+            .and_then(|tab| tab.tree_selection.clone())
+        else {
             self.status = "select a file in the tree first".into();
             cx.notify();
             return;
@@ -3140,7 +3251,7 @@ impl RootView {
         if self.tree_editor.is_some() || self.confirm_delete.is_some() {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let mut paths = Vec::new();
@@ -3158,21 +3269,22 @@ impl RootView {
         self.tree_select(selection, cx);
     }
 
-    /// Select `path` in the active tab's tree and scroll the row into view
+    /// Select `path` in the active file tree and scroll the row into view
     /// (shared by the keyboard navigation handlers).
     fn tree_select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let (tree, root_path) = match self.active_tab() {
+        let (tree, root_path) = match self.active_file_tab() {
             Some(tab) => (&tab.tree, tab.root_path.clone()),
             None => return,
         };
         // The ".." row, when present, is scroll-child 0; tree rows follow it.
-        let up_row = root_path.as_ref().is_some_and(|root| {
-            root.parent().is_some_and(|parent| parent != root.as_path())
-        }) as usize;
+        let up_row = root_path
+            .as_ref()
+            .is_some_and(|root| root.parent().is_some_and(|parent| parent != root.as_path()))
+            as usize;
         let mut paths = Vec::new();
         visible_tree_paths(tree, &mut paths);
         let ix = paths.iter().position(|p| p == &path);
-        if let Some(tab) = self.active_tab_mut() {
+        if let Some(tab) = self.active_file_tab_mut() {
             tab.tree_selection = Some(path);
         }
         if let Some(ix) = ix {
@@ -3188,13 +3300,14 @@ impl RootView {
         if self.tree_editor.is_some() || self.confirm_delete.is_some() {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(selected) = tab.tree_selection.clone() else {
             return;
         };
-        let node_state = find_node(&mut self.tabs[self.active].tree, &selected)
+        let file_tab = self.active_file_tab_index().expect("checked above");
+        let node_state = find_node(&mut self.tabs[file_tab].tree, &selected)
             .map(|node| (node.entry.is_dir, node.expanded));
         match node_state {
             Some((true, false)) => self.toggle_tree_node(selected, cx),
@@ -3202,7 +3315,7 @@ impl RootView {
                 // The row right after a pre-order node is its first child
                 // exactly when it has visible children.
                 let mut paths = Vec::new();
-                if let Some(tab) = self.active_tab() {
+                if let Some(tab) = self.active_file_tab() {
                     visible_tree_paths(&tab.tree, &mut paths);
                 }
                 let first_child = paths
@@ -3225,19 +3338,20 @@ impl RootView {
         if self.tree_editor.is_some() || self.confirm_delete.is_some() {
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(selected) = tab.tree_selection.clone() else {
             return;
         };
-        let node_state = find_node(&mut self.tabs[self.active].tree, &selected)
+        let file_tab = self.active_file_tab_index().expect("checked above");
+        let node_state = find_node(&mut self.tabs[file_tab].tree, &selected)
             .map(|node| (node.entry.is_dir, node.expanded));
         match node_state {
             Some((true, true)) => self.toggle_tree_node(selected, cx),
             _ => {
                 let mut paths = Vec::new();
-                if let Some(tab) = self.active_tab() {
+                if let Some(tab) = self.active_file_tab() {
                     visible_tree_paths(&tab.tree, &mut paths);
                 }
                 let parent = selected
@@ -3264,8 +3378,8 @@ impl RootView {
         let mut offset = self.tree_scroll.offset();
         // Offsets are negative (distance scrolled down); paging down scrolls
         // further negative, paging back toward zero.
-        offset.y =
-            (offset.y - viewport * direction as f32).clamp(-self.tree_scroll.max_offset().y, px(0.));
+        offset.y = (offset.y - viewport * direction as f32)
+            .clamp(-self.tree_scroll.max_offset().y, px(0.));
         self.tree_scroll.set_offset(offset);
         cx.notify();
     }
@@ -3278,7 +3392,7 @@ impl RootView {
     fn start_remote_edit(&mut self, remote: PathBuf, editor: EditorChoice, cx: &mut Context<Self>) {
         self.context_menu = None;
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "not connected".into();
@@ -3289,7 +3403,7 @@ impl RootView {
             cx.notify();
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             self.edit_log(
                 LogLevel::Error,
                 format!("edit: cannot open {}: no active session", remote.display()),
@@ -3316,7 +3430,8 @@ impl RootView {
             if local.is_file() {
                 match self.launch_editor(editor, &local) {
                     Ok(()) => {
-                        self.status = format!("editing {} — saves ask to sync back", remote.display());
+                        self.status =
+                            format!("editing {} — saves ask to sync back", remote.display());
                     }
                     Err(err) => {
                         self.status = format!("editor: {err:#}");
@@ -3388,7 +3503,11 @@ impl RootView {
                     LogLevel::Info,
                     format!("edit: staging {}", remote.display()),
                 );
-                session.download_to_temp(session_id, remote.clone(), self.temp_download_cache.clone());
+                session.download_to_temp(
+                    session_id,
+                    remote.clone(),
+                    self.temp_download_cache.clone(),
+                );
                 self.status = format!("staging {}…", remote.display());
             }
             (None, None) => {
@@ -3516,15 +3635,18 @@ impl RootView {
     /// The outcome is logged instead of returned to the caller.
     #[cfg(windows)]
     fn open_with_windows_default(&self, local: &std::path::Path) -> anyhow::Result<()> {
+        use windows::core::HSTRING;
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::HSTRING;
 
         let file = HSTRING::from(local);
         let verb = HSTRING::from("open");
         let path = local.to_path_buf();
-        crate::windows_dispatch::run_between_dispatches(self.app_hwnd, Arc::new(move || {
-            let result = unsafe { ShellExecuteW(None, &verb, &file, None, None, SW_SHOWNORMAL) };
+        crate::windows_dispatch::run_between_dispatches(
+            self.app_hwnd,
+            Arc::new(move || {
+                let result =
+                    unsafe { ShellExecuteW(None, &verb, &file, None, None, SW_SHOWNORMAL) };
             // A return value greater than 32 is a handle (success); anything
             // at or below 32 is an error code.
             if result.0 as isize <= 32 {
@@ -3534,9 +3656,13 @@ impl RootView {
                     result.0 as isize
                 );
             } else {
-                log::info!("edit: opened {} with its associated application", path.display());
+                    log::info!(
+                        "edit: opened {} with its associated application",
+                        path.display()
+                    );
             }
-        }));
+            }),
+        );
         Ok(())
     }
 
@@ -3681,9 +3807,9 @@ impl RootView {
         cx.notify();
     }
 
-    /// Disconnect the active shell tab (the tab itself stays open).
+    /// Disconnect the shell owning the active terminal or file tree.
     fn disconnect(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab() {
+        if let Some(tab) = self.active_file_tab() {
             if let Some(session) = tab.session.as_ref() {
                 session.disconnect();
             }
@@ -3901,7 +4027,8 @@ impl RootView {
                 || (mods.control && mods.shift && !mods.alt)
                 || (mods.control && !mods.alt && has_selection));
         #[cfg(not(windows))]
-        let copy = keystroke.key == "c" && ((mods.control && mods.shift && !mods.alt) || mods.platform);
+        let copy =
+            keystroke.key == "c" && ((mods.control && mods.shift && !mods.alt) || mods.platform);
         let copy_insert = keystroke.key == "insert" && mods.control && !mods.alt && !mods.shift;
         if copy || copy_insert {
             if let Some(text) = terminal.selected_text() {
@@ -4026,7 +4153,8 @@ impl RootView {
         let paste = (keystroke.key == "v" && mods.control && !mods.alt)
             || (keystroke.key == "insert" && mods.shift && !mods.control && !mods.alt);
         #[cfg(not(windows))]
-        let paste = (keystroke.key == "v" && ((mods.control && mods.shift && !mods.alt) || mods.platform))
+        let paste = (keystroke.key == "v"
+            && ((mods.control && mods.shift && !mods.alt) || mods.platform))
             || (keystroke.key == "insert" && mods.shift && !mods.control && !mods.alt);
         if paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -4103,13 +4231,7 @@ impl RootView {
         } else {
             tab.terminal.term.lock().scroll_display(scroll);
             let at_bottom = matches!(scroll, Scroll::Bottom)
-                || tab
-                    .terminal
-                    .term
-                    .lock()
-                    .renderable_content()
-                    .display_offset
-                    == 0;
+                || tab.terminal.term.lock().renderable_content().display_offset == 0;
             view.follow = at_bottom;
             tab.terminal.mark_dirty();
             at_bottom
@@ -4148,7 +4270,10 @@ impl RootView {
         if let Some(command) = tab.terminal.track_input(bytes) {
             self.history.push(command);
             if let Err(err) = self.history.save() {
-                self.log(LogLevel::Warn, format!("failed to save command history: {err:#}"));
+                self.log(
+                    LogLevel::Warn,
+                    format!("failed to save command history: {err:#}"),
+                );
             }
         }
     }
@@ -4247,7 +4372,7 @@ impl RootView {
     }
 
     fn toggle_tree_node(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(tab) = self.active_file_tab_mut() else {
             return;
         };
         tab.tree_selection = Some(path.clone());
@@ -4371,13 +4496,16 @@ impl RootView {
     /// themselves, files highlight their parent, and hovering the entry's
     /// own parent (or its sibling files) highlights nothing. The background
     /// highlights the tree root unless the entry already lives there.
-    fn tree_drop_highlight(&self, dragged: &DraggedEntry, target: &TreeDragTarget) -> Option<PathBuf> {
-        let root = self.active_tab()?.root_path.clone()?;
+    fn tree_drop_highlight(
+        &self,
+        dragged: &DraggedEntry,
+        target: &TreeDragTarget,
+    ) -> Option<PathBuf> {
+        let root = self.active_file_tab()?.root_path.clone()?;
         let (hover, hover_is_dir) = match target {
             TreeDragTarget::Background => {
                 // Reject the same cases the drop itself rejects.
-                let into_own_subtree =
-                    dragged.is_dir && root.starts_with(dragged.path.as_path());
+                let into_own_subtree = dragged.is_dir && root.starts_with(dragged.path.as_path());
                 let already_at_root = dragged.path.parent() == Some(root.as_path());
                 return (!into_own_subtree && !already_at_root).then_some(root);
             }
@@ -4415,7 +4543,7 @@ impl RootView {
         // The drag ended inside the app, so its staging cache entry is dead
         // weight. A copy registered for remote editing is still in use.
         if !dragged.is_dir {
-            if let Some(tab) = self.active_tab() {
+            if let Some(tab) = self.active_file_tab() {
                 let session_id = tab.session_id;
                 let key = (session_id, dragged.path.clone());
                 if let Some(local) = self.temp_download_cache.lock().remove(&key) {
@@ -4424,14 +4552,14 @@ impl RootView {
             }
         }
         let connected = self
-            .active_tab()
+            .active_file_tab()
             .is_some_and(|tab| tab.state == ConnState::Connected);
         if !connected {
             self.status = "not connected".into();
             cx.notify();
             return;
         }
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return;
         };
         let Some(root) = tab.root_path.clone() else {
@@ -4462,9 +4590,8 @@ impl RootView {
             return; // already in that directory
         }
         let to = target_dir.join(dragged.name.as_ref());
-        self.active_tab_mut()
-            .expect("checked above")
-            .status = format!("moving {} → {}", dragged.path.display(), to.display());
+        self.active_file_tab_mut().expect("checked above").status =
+            format!("moving {} → {}", dragged.path.display(), to.display());
         session.rename(session_id, dragged.path.clone(), to);
         cx.notify();
     }
@@ -4479,7 +4606,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let collapsed_dir = self
-            .active_tab_mut()
+            .active_file_tab_mut()
             .and_then(|tab| {
                 let node = find_node(&mut tab.tree, &path)?;
                 (node.entry.is_dir && !node.expanded).then_some(())
@@ -4500,7 +4627,7 @@ impl RootView {
                 if !still_hovering {
                     return;
                 }
-                if let Some(tab) = this.active_tab_mut() {
+                if let Some(tab) = this.active_file_tab_mut() {
                     if let Some(node) = find_node(&mut tab.tree, &path) {
                         if node.entry.is_dir && !node.expanded {
                             node.expanded = true;
@@ -4528,9 +4655,12 @@ impl ProfileForm {
 
     fn from_profile(index: Option<usize>, profile: &Profile, cx: &mut Context<RootView>) -> Self {
         let (auth_kind, password, key_path, passphrase) = match &profile.auth {
-            AuthMethod::Password { password } => {
-                (AuthKind::Password, password.clone(), String::new(), String::new())
-            }
+            AuthMethod::Password { password } => (
+                AuthKind::Password,
+                password.clone(),
+                String::new(),
+                String::new(),
+            ),
             AuthMethod::KeyFile { path, passphrase } => (
                 AuthKind::KeyFile,
                 String::new(),
@@ -5156,8 +5286,7 @@ impl RootView {
                                 // older matching rows.
                                 let len = view.filtered.len() as i32;
                                 let max = len - 1;
-                                let next =
-                                    (view.filter_offset as i32 + lines).clamp(0, max.max(0));
+                                let next = (view.filter_offset as i32 + lines).clamp(0, max.max(0));
                                 view.filter_offset = next as usize;
                                 view.follow = view.filter_offset == 0;
                                 tab.terminal.mark_dirty();
@@ -5165,17 +5294,15 @@ impl RootView {
                                 return;
                             }
                         }
-                        tab.terminal.term.lock().scroll_display(Scroll::Delta(lines));
+                        tab.terminal
+                            .term
+                            .lock()
+                            .scroll_display(Scroll::Delta(lines));
                         // Scrolling to the very bottom resumes following;
                         // anything else pauses at the current position.
                         if let Some(view) = tab.log_view.as_mut() {
-                            let at_bottom = tab
-                                .terminal
-                                .term
-                                .lock()
-                                .renderable_content()
-                                .display_offset
-                                == 0;
+                            let at_bottom =
+                                tab.terminal.term.lock().renderable_content().display_offset == 0;
                             view.follow = at_bottom;
                         }
                         tab.terminal.mark_dirty();
@@ -5183,22 +5310,24 @@ impl RootView {
                     }
                 }
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 // A real press ends any OLE drag's stand-down period.
                 this.ole_drag_active = false;
                 if let Some(tab) = this.active_tab_mut() {
                     window.focus(&tab.focus_handle, cx);
-                    let filtering = tab
-                        .log_view
-                        .as_ref()
-                        .is_some_and(|view| view.filtering());
+                        let filtering = tab.log_view.as_ref().is_some_and(|view| view.filtering());
                     if let Some(view) = tab.log_view.as_mut() {
                         // Filter mode shows a synthetic row set; grid-based
                         // selection and caret don't apply there.
                         if !filtering {
                             if let Some(geometry) = tab.geometry.lock().as_ref().copied() {
-                                let (line, _col, _side) =
-                                    terminal_grid_point(&tab.terminal, geometry, event.position);
+                                    let (line, _col, _side) = terminal_grid_point(
+                                        &tab.terminal,
+                                        geometry,
+                                        event.position,
+                                    );
                                 let fed = tab.terminal.lines_fed() as i64;
                                 view.caret = Some(line as i64 + fed);
                             }
@@ -5215,19 +5344,23 @@ impl RootView {
                     }
                 }
                 cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
                 if let Some(tab) = this.active_tab() {
                     tab.terminal.selection_end();
                 }
                 cx.notify();
-            }))
+                }),
+            )
             // Dropping OS files onto the terminal uploads them into the
             // active session's remote home directory.
             .can_drop(|value, _, _| value.is::<ExternalPaths>())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let paths = paths.paths().to_vec();
-                let root = this.active_tab().and_then(|tab| tab.root_path.clone());
+                let root = this.active_file_tab().and_then(|tab| tab.root_path.clone());
                 match root {
                     Some(remote_dir) => this.upload_dropped_paths(&paths, remote_dir, cx),
                     None => {
@@ -5237,38 +5370,15 @@ impl RootView {
                 }
             }))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::hover()))
-            .child(
+            .child({
+                let selection_terminal = terminal.clone();
+                let selection_geometry = geometry.clone();
+                let selection_focus = canvas_focus.clone();
                 canvas(
                     {
                         let log_render = log_render.clone();
                         move |bounds, window, _cx| {
                         let focused = canvas_focus.is_focused(window);
-                        // Window-level mouse move (Zed's terminal does the
-                        // same): with the button held and this terminal
-                        // focused, extend the selection even when the cursor
-                        // leaves the terminal bounds. The registration only
-                        // lives for the next frame, so it is renewed on
-                        // every prepaint.
-                        window.on_mouse_event({
-                            let terminal = terminal.clone();
-                            let geometry = geometry.clone();
-                            let canvas_focus = canvas_focus.clone();
-                            move |event: &MouseMoveEvent, phase, window, _cx| {
-                                if phase != DispatchPhase::Bubble
-                                    || event.pressed_button != Some(MouseButton::Left)
-                                    || !canvas_focus.is_focused(window)
-                                    || !terminal.has_selection()
-                                {
-                                    return;
-                                }
-                                let Some(geo) = geometry.lock().as_ref().copied() else {
-                                    return;
-                                };
-                                let (line, col, side) =
-                                    terminal_grid_point(&terminal, geo, event.position);
-                                terminal.selection_update(line, col, side);
-                            }
-                        });
                         let log = log_render.as_ref().map(|(overlay, filter, offset, fed)| {
                             LogRender {
                                 overlay: Some(overlay.as_ref()),
@@ -5290,6 +5400,28 @@ impl RootView {
                         }
                     },
                     move |_bounds, prepaint, window, cx| {
+                        // Register during paint, as required by gpui. The hook
+                        // extends a selection even beyond the terminal bounds.
+                        window.on_mouse_event({
+                            let terminal = selection_terminal.clone();
+                            let geometry = selection_geometry.clone();
+                            let canvas_focus = selection_focus.clone();
+                            move |event: &MouseMoveEvent, phase, window, _cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || event.pressed_button != Some(MouseButton::Left)
+                                    || !canvas_focus.is_focused(window)
+                                    || !terminal.has_selection()
+                                {
+                                    return;
+                        }
+                                let Some(geo) = geometry.lock().as_ref().copied() else {
+                                    return;
+                                };
+                                let (line, col, side) =
+                                    terminal_grid_point(&terminal, geo, event.position);
+                                terminal.selection_update(line, col, side);
+                            }
+                        });
                         for quad in prepaint.backgrounds {
                             window.paint_quad(quad);
                         }
@@ -5319,8 +5451,8 @@ impl RootView {
                         }
                     },
                 )
-                .size_full(),
-            )
+                .size_full()
+            })
     }
 }
 
@@ -5728,8 +5860,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
             ("eye button", "toggle local echo (typing lag on slow links)"),
             ("theme dropdown", "switch between the bundled themes"),
             (
-                "REST API",
-                "http://127.0.0.1:48920 — bearer token in the config dir (api_token); GET / lists endpoints",
+                "REST API (opt-in)",
+                "start with --api or AETHERIUM_API=1; http://127.0.0.1:48920 — bearer token in the config dir",
             ),
         ],
     },
@@ -5756,7 +5888,13 @@ fn header_icon_button(
         .active(|style| style.opacity(0.8))
         .cursor_pointer()
         .tooltip(tip(tooltip))
-        .child(svg().path(icon).w(px(14.)).h(px(14.)).text_color(theme::text()))
+        .child(
+            svg()
+                .path(icon)
+                .w(px(14.))
+                .h(px(14.))
+                .text_color(theme::text()),
+        )
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .into_any_element()
 }
@@ -5879,15 +6017,27 @@ impl RootView {
                     .truncate()
                     .child(summary),
             )
-            .child(header_icon_button("new-profile", assets::ICON_PLUS, "New profile", cx, |this, window, cx| {
-                this.open_new_profile_form(window, cx)
-            }))
-            .child(header_icon_button("edit-profile", assets::ICON_PENCIL, "Edit profile", cx, |this, window, cx| {
-                this.open_edit_profile_form(window, cx)
-            }))
-            .child(header_icon_button("delete-profile", assets::ICON_TRASH, "Delete profile", cx, |this, _window, cx| {
-                this.delete_selected_profile(cx)
-            }))
+            .child(header_icon_button(
+                "new-profile",
+                assets::ICON_PLUS,
+                "New profile",
+                cx,
+                |this, window, cx| this.open_new_profile_form(window, cx),
+            ))
+            .child(header_icon_button(
+                "edit-profile",
+                assets::ICON_PENCIL,
+                "Edit profile",
+                cx,
+                |this, window, cx| this.open_edit_profile_form(window, cx),
+            ))
+            .child(header_icon_button(
+                "delete-profile",
+                assets::ICON_TRASH,
+                "Delete profile",
+                cx,
+                |this, _window, cx| this.delete_selected_profile(cx),
+            ))
             .child(header_icon_button(
                 "toggle-echo",
                 if self.local_echo {
@@ -6213,7 +6363,11 @@ fn log_toolbar_button(
                     .min_w(px(40.))
                     .text_xs()
                     .text_color(theme::text_dim())
-                    .child(if filtering { format!("{filter_count}") } else { String::new() }),
+                    .child(if filtering {
+                        format!("{filter_count}")
+                    } else {
+                        String::new()
+                    }),
             )
             .child(divider())
             // Bookmarks.
@@ -6282,7 +6436,9 @@ fn log_toolbar_button(
                         .unwrap_or_else(|| "session".to_string()),
                     false,
                 ),
-                TabKind::Log { remote_path, ended, .. } => (
+                TabKind::Log {
+                    remote_path, ended, ..
+                } => (
                     format!(
                         "⧉ {}{}",
                         remote_path
@@ -6379,10 +6535,8 @@ fn log_toolbar_button(
                 |this, event: &DragMoveEvent<SplitDrag>, _, cx| {
                     // The content row starts at the window's left edge, so the
                     // mouse position maps directly onto the sidebar width.
-                    this.sidebar_width = (event.event.position.x - px(2.)).clamp(
-                        px(180.),
-                        px(640.),
-                    );
+                    this.sidebar_width =
+                        (event.event.position.x - px(2.)).clamp(px(180.), px(640.));
                     cx.notify();
                 },
             ))
@@ -6416,9 +6570,15 @@ fn log_toolbar_button(
                     .cursor_pointer()
                     .text_xs()
                     .text_center()
-                    .text_color(if is_active { theme::text() } else { theme::text_dim() })
+                    .text_color(if is_active {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
                     .when(is_active, |item| item.bg(theme::selection()))
-                    .when(!is_active, |item| item.hover(|style| style.bg(theme::hover())))
+                    .when(!is_active, |item| {
+                        item.hover(|style| style.bg(theme::hover()))
+                    })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sidebar_tab = tab;
@@ -6455,7 +6615,12 @@ fn log_toolbar_button(
                             .h(px(12.))
                             .text_color(theme::text_dim()),
                     )
-                    .child(div().text_xs().text_color(theme::text_dim()).child("PROFILES")),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_dim())
+                            .child("PROFILES"),
+                    ),
             )
             .child(self.render_profile_list(cx))
             .child(
@@ -6519,10 +6684,15 @@ fn log_toolbar_button(
                         .text_color(theme::text_dim())
                         .child(format!("TOOL LOG — {} entries", self.logs.len())),
                 )
-                .child(header_button("log-clear", "clear", cx, |this, _window, cx| {
+                .child(header_button(
+                    "log-clear",
+                    "clear",
+                    cx,
+                    |this, _window, cx| {
                     this.logs.clear();
                     cx.notify();
-                })),
+                    },
+                )),
         );
         if self.logs.is_empty() {
             return section
@@ -6587,10 +6757,10 @@ fn log_toolbar_button(
     }
 
     /// The FILES sidebar section: session header (profile, download,
-    /// disconnect) plus the active tab's file tree.
+    /// disconnect) plus the active shell or log parent tab's file tree.
     fn render_active_files(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut section = div().flex().flex_col().flex_1().min_h(px(0.));
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_file_tab() else {
             return section
                 .child(
                     div()
@@ -6696,9 +6866,8 @@ fn log_toolbar_button(
                                     .rounded_sm()
                                     .tooltip(tip("Show file sizes"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tree_details = if this.tree_details
-                                            == TreeDetails::Size
-                                        {
+                                        this.tree_details =
+                                            if this.tree_details == TreeDetails::Size {
                                             TreeDetails::None
                                         } else {
                                             TreeDetails::Size
@@ -6729,9 +6898,8 @@ fn log_toolbar_button(
                                     .rounded_sm()
                                     .tooltip(tip("Show permissions instead of sizes"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tree_details = if this.tree_details
-                                            == TreeDetails::Permissions
-                                        {
+                                        this.tree_details =
+                                            if this.tree_details == TreeDetails::Permissions {
                                             TreeDetails::None
                                         } else {
                                             TreeDetails::Permissions
@@ -6770,7 +6938,11 @@ fn log_toolbar_button(
         let now = now_unix();
         let mut rows = Vec::new();
         for (ix, entry) in self.recents.entries.iter().enumerate() {
-            let subtitle = format!("{} · {}", entry.profile_name, relative_time(now, entry.connected_at_unix));
+            let subtitle = format!(
+                "{} · {}",
+                entry.profile_name,
+                relative_time(now, entry.connected_at_unix)
+            );
             let connected = self.is_connected_for(&entry.host, entry.port, &entry.username);
             rows.push(
                 div()
@@ -6882,7 +7054,8 @@ fn log_toolbar_button(
                     .hover(|row| row.bg(theme::hover()))
                     // Single click selects; double click connects right away
                     // (MobaXterm habit).
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         this.selected = Some(ix);
                         let double = matches!(
                             event,
@@ -6895,7 +7068,8 @@ fn log_toolbar_button(
                             }
                         }
                         cx.notify();
-                    }))
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -6962,7 +7136,7 @@ fn log_toolbar_button(
     /// when the parent's entries arrive.
     // [impl->req~tree-parent-navigation~1]
     fn navigate_tree_up(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(tab) = self.active_file_tab_mut() else {
             return;
         };
         if tab.state != ConnState::Connected {
@@ -6989,7 +7163,7 @@ fn log_toolbar_button(
     /// Render an "up one level" row at the top of the file tree when the
     /// current root has a parent directory.
     fn tree_up_row(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let can_go_up = self.active_tab().is_some_and(|tab| {
+        let can_go_up = self.active_file_tab().is_some_and(|tab| {
             let Some(root) = tab.root_path.as_ref() else {
                 return false;
             };
@@ -7020,11 +7194,7 @@ fn log_toolbar_button(
                         .h(px(14.))
                         .text_color(theme::text_dim()),
                 )
-                .child(
-                    div()
-                        .text_color(theme::text_dim())
-                        .child(".."),
-                )
+                .child(div().text_color(theme::text_dim()).child(".."))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.navigate_tree_up(cx);
                 }))
@@ -7040,7 +7210,7 @@ fn log_toolbar_button(
         // navigation can scroll rows into view.
         let tree_scroll = self.tree_scroll.clone();
         let empty: Vec<TreeNode> = Vec::new();
-        let (tree, tree_selection, connected, tree_focus) = match self.active_tab() {
+        let (tree, tree_selection, connected, tree_focus) = match self.active_file_tab() {
             Some(tab) => (
                 &tab.tree,
                 tab.tree_selection.clone(),
@@ -7060,14 +7230,18 @@ fn log_toolbar_button(
                     .px_3()
                     .py_1()
                     .text_color(theme::text_dim())
-                    .child(if connected { "loading…" } else { "connect to browse files" })
+                    .child(if connected {
+                        "loading…"
+                    } else {
+                        "connect to browse files"
+                    })
                     .into_any_element(),
             );
         } else {
             if let Some(up_row) = up_row {
                 rows.push(up_row);
             }
-            let tab = self.active_tab();
+            let tab = self.active_file_tab();
             render_tree_rows(
                 tree,
                 0,
@@ -7082,12 +7256,13 @@ fn log_toolbar_button(
                 &mut rows,
             );
         }
-        div()
+        let tree = div()
             .flex_1()
             .min_h(px(0.))
             .id("file-tree")
             .track_scroll(&tree_scroll)
             .overflow_scroll()
+            .pr(px(TREE_SCROLLBAR_WIDTH))
             .flex()
             .flex_col()
             // Focus + key context for tree shortcuts (Delete/Backspace ask to
@@ -7127,7 +7302,7 @@ fn log_toolbar_button(
             .can_drop(|value, _, _| value.is::<ExternalPaths>() || value.is::<DraggedEntry>())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let paths = paths.paths().to_vec();
-                let root = this.active_tab().and_then(|tab| tab.root_path.clone());
+                let root = this.active_file_tab().and_then(|tab| tab.root_path.clone());
                 match root {
                     Some(remote_dir) => this.upload_dropped_paths(&paths, remote_dir, cx),
                     None => {
@@ -7147,7 +7322,8 @@ fn log_toolbar_button(
                     if this.ole_drag_active {
                         return;
                     }
-                    let is_current = matches!(this.tree_drag_target, Some(TreeDragTarget::Background));
+                    let is_current =
+                        matches!(this.tree_drag_target, Some(TreeDragTarget::Background));
                     if event.bounds.contains(&event.event.position) {
                         if !is_current {
                             this.tree_dragging = Some(event.drag(cx).clone());
@@ -7161,7 +7337,127 @@ fn log_toolbar_button(
                 },
             ))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::drop_target()))
-            .children(rows)
+            .children(rows);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(tree)
+            .child(self.render_file_tree_scrollbar(cx))
+            .into_any_element()
+    }
+
+    // [impl->req~file-tree-scrollbar~1]
+    fn render_file_tree_scrollbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let viewport = f32::from(self.tree_scroll.bounds().size.height);
+        let max_offset = f32::from(self.tree_scroll.max_offset().y);
+        let offset = f32::from(self.tree_scroll.offset().y);
+        let (thumb_height, thumb_top) = scrollbar_thumb_geometry(viewport, max_offset, offset);
+        let scroll = self.tree_scroll.clone();
+        let entity = cx.entity();
+        div()
+            .id("file-tree-scrollbar")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(TREE_SCROLLBAR_WIDTH))
+            .bg(theme::button())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let viewport = f32::from(this.tree_scroll.bounds().size.height);
+                    let max_offset = f32::from(this.tree_scroll.max_offset().y);
+                    if viewport > 0. && max_offset > 0. {
+                        let (thumb_height, _) = scrollbar_thumb_geometry(viewport, max_offset, 0.);
+                        if viewport > thumb_height {
+                            let track_top = f32::from(this.tree_scroll.bounds().origin.y);
+                            let mouse_y = f32::from(event.position.y) - track_top;
+                            let ratio = ((mouse_y - thumb_height / 2.) / (viewport - thumb_height))
+                                .clamp(0., 1.);
+                            let offset = -max_offset * ratio;
+                            let mut position = scroll.offset();
+                            position.y = px(offset);
+                            scroll.set_offset(position);
+                            this.tree_scroll_drag = Some((event.position.y, px(offset)));
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("file-tree-scrollbar-thumb")
+                    .absolute()
+                    .top(px(thumb_top))
+                    .left_0()
+                    .right_0()
+                    .h(px(thumb_height))
+                    .rounded_sm()
+                    .bg(theme::text_dim())
+                    .hover(|style| style.bg(theme::accent()))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.tree_scroll_drag =
+                                Some((event.position.y, this.tree_scroll.offset().y));
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event({
+                            let entity = entity.clone();
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let Some((start_mouse, start_offset)) =
+                                    entity.read(cx).tree_scroll_drag
+                                else {
+                                    return;
+                                };
+                                entity.update(cx, |this, cx| {
+                                    let viewport = f32::from(this.tree_scroll.bounds().size.height);
+                                    let max_offset = f32::from(this.tree_scroll.max_offset().y);
+                                    if viewport <= 0. || max_offset <= 0. {
+                                        return;
+                                    }
+                                    let (thumb_height, _) =
+                                        scrollbar_thumb_geometry(viewport, max_offset, 0.);
+                                    if viewport <= thumb_height {
+                                        return;
+                                    }
+                                    let distance = f32::from(event.position.y - start_mouse);
+                                    let offset = (f32::from(start_offset)
+                                        - distance * max_offset / (viewport - thumb_height))
+                                        .clamp(-max_offset, 0.);
+                                    let mut position = this.tree_scroll.offset();
+                                    position.y = px(offset);
+                                    this.tree_scroll.set_offset(position);
+                                    cx.notify();
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let entity = entity.clone();
+                            move |_: &MouseUpEvent, _, _, cx| {
+                                entity.update(cx, |this, _| {
+                                    this.tree_scroll_drag = None;
+                                });
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
             .into_any_element()
     }
 
@@ -7187,7 +7483,11 @@ fn log_toolbar_button(
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(if active { theme::accent() } else { theme::button() })
+                    .bg(if active {
+                        theme::accent()
+                    } else {
+                        theme::button()
+                    })
                     .hover(|style| style.bg(theme::button_hover()))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7245,11 +7545,7 @@ fn log_toolbar_button(
             .on_action(cx.listener(|this, _: &Backtab, window, cx| {
                 this.form_tab(true, window, cx);
             }))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(title),
-            )
+            .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
             .children(rows)
             .child(
                 div()
@@ -7257,12 +7553,18 @@ fn log_toolbar_button(
                     .flex_row()
                     .gap_2()
                     .justify_end()
-                    .child(header_button("cancel-form", "Cancel", cx, |this, _window, cx| {
-                        this.cancel_form(cx)
-                    }))
-                    .child(header_button("save-form", "Save", cx, |this, _window, cx| {
-                        this.save_form(cx)
-                    })),
+                    .child(header_button(
+                        "cancel-form",
+                        "Cancel",
+                        cx,
+                        |this, _window, cx| this.cancel_form(cx),
+                    ))
+                    .child(header_button(
+                        "save-form",
+                        "Save",
+                        cx,
+                        |this, _window, cx| this.save_form(cx),
+                    )),
             )
             .into_any_element()
     }
@@ -7284,11 +7586,17 @@ fn log_toolbar_button(
             None => (ConnState::Disconnected, None, self.status.clone()),
         };
         let (state_icon, state_text, state_color) = match state {
-            ConnState::Disconnected => (assets::ICON_DISCONNECTED, "disconnected", theme::text_dim()),
+            ConnState::Disconnected => {
+                (assets::ICON_DISCONNECTED, "disconnected", theme::text_dim())
+            }
             ConnState::Connecting => (assets::ICON_SIGNAL_MEDIUM, "connecting…", theme::warning()),
             ConnState::Connected => (assets::ICON_SIGNAL_HIGH, "connected", theme::success()),
             // [impl->req~connect-error-visibility~1]
-            ConnState::Failed => (assets::ICON_DISCONNECTED, "connection failed", theme::danger()),
+            ConnState::Failed => (
+                assets::ICON_DISCONNECTED,
+                "connection failed",
+                theme::danger(),
+            ),
         };
         // Active transfer progress, shown between the state and the status
         // message: a graphical bar when the total is known, plus the
@@ -7302,7 +7610,12 @@ fn log_toolbar_button(
             parts.push(label.clone());
             if *total > 0 {
                 let pct = (*done as f64 / *total as f64 * 100.0).min(100.0) as u64;
-                parts.push(format!("{}/{} ({}%)", format_size(*done), format_size(*total), pct));
+                parts.push(format!(
+                    "{}/{} ({}%)",
+                    format_size(*done),
+                    format_size(*total),
+                    pct
+                ));
             } else {
                 parts.push(format_size(*done));
             }
@@ -7408,12 +7721,7 @@ fn log_toolbar_button(
                         })),
                 )
             })
-            .child(
-                div()
-                    .text_color(theme::text_dim())
-                    .truncate()
-                    .child(status),
-            )
+            .child(div().text_color(theme::text_dim()).truncate().child(status))
             .into_any_element()
     }
 }
@@ -7448,8 +7756,16 @@ fn format_mode(mode: u32, is_dir: bool) -> String {
     ];
     for (g, (special, special_on, special_off, exec)) in groups.iter().enumerate() {
         let shift = 3 * g as u32;
-        out.push(if mode & (0o400u32 >> shift) != 0 { 'r' } else { '-' });
-        out.push(if mode & (0o200u32 >> shift) != 0 { 'w' } else { '-' });
+        out.push(if mode & (0o400u32 >> shift) != 0 {
+            'r'
+        } else {
+            '-'
+        });
+        out.push(if mode & (0o200u32 >> shift) != 0 {
+            'w'
+        } else {
+            '-'
+        });
         let exec_set = mode & exec != 0;
         let special_set = mode & special != 0;
         out.push(match (special_set, exec_set) {
@@ -7517,7 +7833,10 @@ fn render_tree_rows(
 
         rows.push(
             div()
-                .id(SharedString::from(format!("tree:{}", node.entry.path.display())))
+                .id(SharedString::from(format!(
+                    "tree:{}",
+                    node.entry.path.display()
+                )))
                 .h(px(24.))
                 .ml(px(4. + depth as f32 * 14.))
                 .mr(px(4.))
@@ -7531,7 +7850,8 @@ fn render_tree_rows(
                 .when(is_selected, |row| row.bg(theme::selection()))
                 .when(!is_selected, |row| row.hover(|row| row.bg(theme::hover())))
                 .when(highlighted, |row| row.bg(theme::drop_target()))
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.focus_file_tree(window, cx);
                     // Double-click a file to edit it locally (MobaXterm
                     // style: staged to a temp file, opened in the local
@@ -7546,7 +7866,8 @@ fn render_tree_rows(
                     } else {
                         this.toggle_tree_node(path.clone(), cx);
                     }
-                }))
+                    }),
+                )
                 // Start dragging this entry; a small label follows the cursor
                 // (Zed's project-panel drag image). Files also start a
                 // background temp download so drag-out can offer a real local
@@ -7643,8 +7964,9 @@ fn render_tree_rows(
                         if drag.is_dir {
                             let name = drag.name.to_string();
                             let _ = weak_root.update(cx, |this, cx| {
-                                this.status =
-                                    format!("drag-out: {name} is a folder — only files can be dragged out");
+                                this.status = format!(
+                                    "drag-out: {name} is a folder — only files can be dragged out"
+                                );
                                 cx.notify();
                             });
                             return None;
@@ -7667,10 +7989,7 @@ fn render_tree_rows(
                             std::thread::sleep(Duration::from_millis(50));
                         };
                         let payload = local.map(|local| {
-                            ExternalDragPayload::Files(FileDragPaths::new([(
-                                local,
-                                false,
-                            )]))
+                            ExternalDragPayload::Files(FileDragPaths::new([(local, false)]))
                         });
                         log::info!(
                             "drag-out: resolve {} (session {session_id}) → {}",
@@ -7752,22 +8071,18 @@ fn render_tree_rows(
                 .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::drop_target()))
                 // Right-click for the context menu: files get the full
                 // action set, directories the ZIP download.
-                .on_mouse_down(
-                    MouseButton::Right,
-                    {
+                .on_mouse_down(MouseButton::Right, {
                         let menu_path = node.entry.path.clone();
                         let menu_is_dir = node.entry.is_dir;
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             this.focus_file_tree(window, cx);
-                            if let Some(tab) = this.active_tab_mut() {
+                        if let Some(tab) = this.active_file_tab_mut() {
                                 tab.tree_selection = Some(menu_path.clone());
                             }
-                            this.context_menu =
-                                Some((event.position, menu_path.clone(), menu_is_dir));
+                        this.context_menu = Some((event.position, menu_path.clone(), menu_is_dir));
                             cx.notify();
                         })
-                    },
-                )
+                })
                 .child(
                     // Leading glyph: disclosure chevron for directories,
                     // a file icon for files (Zed project-panel layout).
@@ -7819,12 +8134,7 @@ fn render_tree_rows(
                         .child(node.entry.name.clone()),
                 )
                 .when(node.loading, |row| {
-                    row.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_dim())
-                            .child("…"),
-                    )
+                    row.child(div().text_xs().text_color(theme::text_dim()).child("…"))
                 })
                 .when(details == TreeDetails::Size && !is_dir, |row| {
                     row.child(
@@ -7852,7 +8162,8 @@ fn render_tree_rows(
         if node.expanded {
             // A create editor targeting this directory goes before its
             // children.
-            if let Some(ed) = editor.filter(|ed| ed.target.is_none() && ed.parent == node.entry.path)
+            if let Some(ed) =
+                editor.filter(|ed| ed.target.is_none() && ed.parent == node.entry.path)
             {
                 rows.push(tree_editor_row(ed, depth + 1, ed.is_dir));
             }
@@ -7879,11 +8190,7 @@ fn render_tree_rows(
 /// Escape are handled by the tree container's ConfirmDelete/CancelDelete
 /// action handlers (the FileTree key bindings dispatch there while the
 /// field is focused).
-fn tree_editor_row(
-    editor: &TreeEditor,
-    depth: usize,
-    is_dir: bool,
-) -> gpui::AnyElement {
+fn tree_editor_row(editor: &TreeEditor, depth: usize, is_dir: bool) -> gpui::AnyElement {
     div()
         .id("tree-editor-row")
         .h(px(24.))
@@ -8091,26 +8398,38 @@ impl Render for RootView {
                         .right_0()
                         .bottom_0()
                         .left_0()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
                             this.theme_menu = false;
                             cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
                             this.theme_menu = false;
                             cx.notify();
-                        })),
+                            }),
+                        ),
                 )
                 .child(
                     // Swallow presses that start inside the menu so they
                     // never reach the dismiss layer below: otherwise the
                     // dismiss closes the menu between the row's mouse-down
                     // and mouse-up, and the row's click never completes.
-                    menu.on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                    menu.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
-                    })),
+                        }),
+                    ),
                 );
         }
 
@@ -8232,7 +8551,11 @@ impl Render for RootView {
                             .hover(|item| item.bg(theme::selection()))
                             .child(format!("Edit {file_name}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_remote_edit(edit_path.clone(), EditorChoice::Default, cx);
+                                this.start_remote_edit(
+                                    edit_path.clone(),
+                                    EditorChoice::Default,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -8247,7 +8570,11 @@ impl Render for RootView {
                             .hover(|item| item.bg(theme::selection()))
                             .child("Open in VS Code")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_remote_edit(vscode_path.clone(), EditorChoice::VsCode, cx);
+                                this.start_remote_edit(
+                                    vscode_path.clone(),
+                                    EditorChoice::VsCode,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -8308,26 +8635,38 @@ impl Render for RootView {
                         .right_0()
                         .bottom_0()
                         .left_0()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
                             this.context_menu = None;
                             cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
                             this.context_menu = None;
                             cx.notify();
-                        })),
+                            }),
+                        ),
                 )
                 .child(
                     // Swallow presses that start inside the menu so they
                     // never reach the dismiss layer (same race as the theme
                     // menu: the dismiss would close the menu between a
                     // row's mouse-down and mouse-up).
-                    menu.on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                    menu.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
-                    })),
+                        }),
+                    ),
                 );
         }
 
@@ -8371,10 +8710,7 @@ impl Render for RootView {
                         ),
                 );
             for section in HELP_SECTIONS {
-                let mut block = div()
-                    .flex()
-                    .flex_col()
-                    .child(
+                let mut block = div().flex().flex_col().child(
                         div()
                             .pb_1()
                             .text_sm()
@@ -8411,8 +8747,7 @@ impl Render for RootView {
                 }
                 panel = panel.child(block);
             }
-            root = root
-                .child(
+            root = root.child(
                     div()
                         .id("help-overlay")
                         .absolute()
@@ -8423,24 +8758,36 @@ impl Render for RootView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
                             this.help_open = false;
                             cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
                             this.help_open = false;
                             cx.notify();
-                        }))
+                        }),
+                    )
                         .child(
                             // Swallow presses inside the panel so they don't
                             // hit the dismiss layer (same race as the menus).
                             panel
-                                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
-                                }))
-                                .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
-                                })),
+                                }),
+                            ),
                         ),
                 );
         }
@@ -8529,12 +8876,7 @@ impl Render for RootView {
                     panel = panel.child(header);
                     const ROWS: [&str; 3] = ["user", "group", "other"];
                     for row in 0..3 {
-                        let mut line = div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
+                        let mut line = div().flex().flex_row().items_center().gap_1().child(
                                 div()
                                     .w(px(56.))
                                     .flex_none()
@@ -8669,8 +9011,7 @@ impl Render for RootView {
                             })),
                     ),
             );
-            root = root
-                .child(
+            root = root.child(
                     div()
                         .id("chmod-overlay")
                         .absolute()
@@ -8681,22 +9022,34 @@ impl Render for RootView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
                             this.chmod_dialog = None;
                             cx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
                             this.chmod_dialog = None;
                             cx.notify();
-                        }))
+                        }),
+                    )
                         .child(
                             panel
-                                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
-                                }))
-                                .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
-                                })),
+                                }),
+                            ),
                         ),
                 );
         }
@@ -8723,14 +9076,20 @@ impl Render for RootView {
                     .items_center()
                     .justify_center()
                     .bg(gpui::black().opacity(0.4))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
                         this.confirm_delete = None;
                         cx.notify();
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
                         this.confirm_delete = None;
                         cx.notify();
-                    }))
+                        }),
+                    )
                     .child(
                         div()
                             .id("delete-dialog-panel")
@@ -8744,12 +9103,18 @@ impl Render for RootView {
                             .flex_col()
                             .gap_3()
                             .shadow_md()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
-                            }))
-                            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
-                            }))
+                                }),
+                            )
                             .child(
                                 div()
                                     .text_sm()
@@ -8943,12 +9308,18 @@ impl Render for RootView {
                     .items_center()
                     .justify_center()
                     .bg(gpui::black().opacity(0.4))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
                         this.answer_edit_sync(false, cx);
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
                         this.answer_edit_sync(false, cx);
-                    }))
+                        }),
+                    )
                     .child(
                         div()
                             .id("edit-sync-panel")
@@ -8962,12 +9333,18 @@ impl Render for RootView {
                             .flex_col()
                             .gap_3()
                             .shadow_md()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
-                            }))
-                            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| {
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| {
                                 cx.stop_propagation();
-                            }))
+                                }),
+                            )
                             .child(
                                 div()
                                     .text_sm()
@@ -8978,10 +9355,7 @@ impl Render for RootView {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_dim())
-                                    .child(format!(
-                                        "Upload the changes back to {}?",
-                                        ask.target
-                                    )),
+                                    .child(format!("Upload the changes back to {}?", ask.target)),
                             )
                             .child(
                                 div()
@@ -9039,7 +9413,9 @@ impl Render for RootView {
 // selected directory (or steps into it), and TreeLeft collapses it (or
 // moves the selection to the parent row).
 // Handlers live on the file-tree container.
-gpui::actions!(file_tree, [
+gpui::actions!(
+    file_tree,
+    [
     DeleteEntry,
     CancelDelete,
     ConfirmDelete,
@@ -9050,7 +9426,8 @@ gpui::actions!(file_tree, [
     TreePageDown,
     TreeLeft,
     TreeRight
-]);
+    ]
+);
 
 #[cfg(test)]
 // [utest->req~uncolored-cell-coloring~1]
@@ -9281,5 +9658,25 @@ mod tests {
             remote_path_string(std::path::Path::new("/home/root\\sovd\\config.toml")),
             "/home/root/sovd/config.toml"
         );
+    }
+
+    // [utest->req~file-tree-scrollbar~1]
+    #[test]
+    fn file_tree_scrollbar_is_grabbable_and_covers_the_full_range() {
+        let (height, top) = scrollbar_thumb_geometry(200., 800., 0.);
+        assert_eq!(height, 40.);
+        assert_eq!(top, 0.);
+
+        let (height, top) = scrollbar_thumb_geometry(200., 800., -800.);
+        assert_eq!(height, 40.);
+        assert_eq!(top, 160.);
+
+        let (height, top) = scrollbar_thumb_geometry(200., 800., -400.);
+        assert_eq!(height, 40.);
+        assert_eq!(top, 80.);
+
+        let (height, _) = scrollbar_thumb_geometry(200., 100_000., 0.);
+        assert_eq!(height, TREE_SCROLLBAR_MIN_THUMB);
+        assert_eq!(scrollbar_thumb_geometry(200., 0., 0.), (200., 0.));
     }
 }

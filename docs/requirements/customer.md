@@ -115,3 +115,17 @@ I want a chmod UI on right click in the file tree — see and edit an
 entry's permissions without opening a terminal.
 
 **Tags:** files
+
+## creq~usable-files-while-tailing~1
+
+When a log is tailed the files tree shall still be shown on the left side.
+Also the files shall always show a good grabbable scrollbar.
+
+**Tags:** files, logs, usability
+
+## creq~rest-api-only-when-requested~1
+
+IT complains about the REST service. Normal SSH/SFTP use should not open a
+local HTTP listener unless I explicitly enable AI/script integration.
+
+**Tags:** integration, security

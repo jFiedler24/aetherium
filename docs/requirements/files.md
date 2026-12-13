@@ -140,3 +140,33 @@ to and from the nine permission bits exactly.
 **Covers:** feat~chmod-ui~1
 
 **Needs:** impl, utest
+
+## feat~usable-file-tree~1
+
+The file tree shall remain visible and usable while a remote log is being
+followed, and shall provide an always-visible, easily grabbable scrollbar.
+
+**Covers:** creq~usable-files-while-tailing~1
+
+**Needs:** req, impl
+
+## req~log-parent-file-tree~1
+
+When a log-follow tab is active, the Files sidebar shall show the parent
+shell tab's current remote file tree. Tree navigation and file operations
+shall operate on that parent session without switching away from the log.
+
+**Covers:** feat~usable-file-tree~1
+
+**Needs:** impl
+
+## req~file-tree-scrollbar~1
+
+The file tree shall reserve a visible vertical scrollbar track and show a
+proportionally sized thumb with a minimum grabbable height of 32 pixels.
+Dragging the thumb shall update the tree's scroll position across the full
+scroll range, including while a log-follow tab is active.
+
+**Covers:** feat~usable-file-tree~1
+
+**Needs:** impl, utest

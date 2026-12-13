@@ -10,9 +10,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod api;
-mod collect;
-mod zip;
 mod assets;
+mod collect;
 mod crypto;
 mod history;
 mod log_highlight;
@@ -27,10 +26,9 @@ mod ui;
 mod windows_dispatch;
 #[cfg(windows)]
 mod windows_drag;
+mod zip;
 
-use gpui::{
-    App, Bounds, KeyBinding, WindowBounds, WindowOptions, point, prelude::*, px, size,
-};
+use gpui::{point, prelude::*, px, size, App, Bounds, KeyBinding, WindowBounds, WindowOptions};
 
 use crate::ui::{
     CancelDelete, ConfirmDelete, DeleteEntry, RenameEntry, RootView, TreeDown, TreeLeft,
@@ -41,7 +39,9 @@ const LOG_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3f%:z";
 
 // [impl->req~detailed-log-timestamps~1]
 pub(crate) fn detailed_timestamp() -> String {
-    chrono::Local::now().format(LOG_TIMESTAMP_FORMAT).to_string()
+    chrono::Local::now()
+        .format(LOG_TIMESTAMP_FORMAT)
+        .to_string()
 }
 
 // [impl->req~detailed-log-timestamps~1]
@@ -162,17 +162,28 @@ fn main() {
             origin: point(px(60.), px(60.)),
             size: size(px(1200.), px(760.)),
         };
-        // Local REST API for AI/script control of the running UI. The advert
-        // goes to the log (stderr on macOS/Linux, <config>/aetherium.log on
-        // Windows) and the status bar.
+            // The optional local REST API starts only on explicit request.
+            // [impl->req~rest-api-disabled-by-default~1]
+            // [impl->feat~rest-api-opt-in~1]
         let (api_tx, api_rx) = std::sync::mpsc::channel();
-        let api_info = api::start(api_tx);
+            let api_enabled = api::requested(
+                std::env::args_os().any(|arg| arg == "--api"),
+                std::env::var("AETHERIUM_API").ok().as_deref(),
+                std::env::var("AETHERIUM_API_PORT").ok().as_deref(),
+            );
+            let api_info = if api_enabled {
+                api::start(api_tx)
+            } else {
+                None
+            };
         if let Some(info) = api_info.as_ref() {
             log::info!(
                 "REST API listening on {} (bearer token: {})",
                 api::url(info),
                 info.token_path.display()
             );
+            } else if api_enabled {
+                log::warn!("REST API requested but no localhost port could be bound");
         }
         cx.open_window(
             WindowOptions {

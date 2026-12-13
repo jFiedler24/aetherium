@@ -6,14 +6,15 @@ description: Control a running aetherium SSH/SFTP client through its localhost R
 # aetherium — AI control via the local REST API
 
 aetherium is a GUI SSH/SFTP client (gpui-based, Zed's UI framework).
-While it runs, it exposes a **self-describing HTTP API on 127.0.0.1**
-that drives the *visible UI*: every operation runs on the user's open
-SSH sessions. There are no hidden connections — tabs opened via the API
-appear on screen.
+When explicitly enabled, it exposes a **self-describing HTTP API on
+127.0.0.1** that drives the *visible UI*: every operation runs on the
+user's open SSH sessions. There are no hidden connections — tabs opened
+via the API appear on screen. The API is off by default.
 
 ## Connecting
 
-1. The app must be running.
+1. Start the app with `--api` or `AETHERIUM_API=1` (setting
+   `AETHERIUM_API_PORT` also enables it).
 2. Base URL: `http://127.0.0.1:48920` — the exact port is in the app's
    startup log and status bar (`AETHERIUM_API_PORT` overrides; fallback
    range 48920–48925). Try `GET /health` to test.

@@ -4,7 +4,8 @@
 //!
 //! - Binds 127.0.0.1 only; every endpoint except `/` and `/health` needs
 //!   `Authorization: Bearer <token>` where the token lives in
-//!   `<config dir>/api_token` (created on first start).
+//!   `<config dir>/api_token` (created when the API is first enabled).
+//! - Opt in with `--api`, `AETHERIUM_API=1`/`true`, or `AETHERIUM_API_PORT`.
 //! - Port: `AETHERIUM_API_PORT`, else 48920..=48925, else ephemeral.
 //! - Requests cross to the UI thread as [`ApiRequest`]s; replies come back
 //!   over oneshot channels as serde_json `Value`s of the shape
@@ -15,7 +16,7 @@ use std::net::TcpListener;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::crypto::config_dir;
 
@@ -28,7 +29,11 @@ pub enum ApiRequest {
     /// Open a visible shell tab for the target profile.
     OpenSession { target: String, reply: Responder },
     /// Open a SnakeTail-style log-follow tab for a remote file.
-    OpenLog { target: String, path: String, reply: Responder },
+    OpenLog {
+        target: String,
+        path: String,
+        reply: Responder,
+    },
     /// Run a command on the target's connected session.
     Exec {
         target: String,
@@ -37,9 +42,17 @@ pub enum ApiRequest {
         reply: Responder,
     },
     /// List a remote directory.
-    ListFiles { target: String, path: String, reply: Responder },
+    ListFiles {
+        target: String,
+        path: String,
+        reply: Responder,
+    },
     /// Download a remote file; the reply carries base64 content.
-    DownloadFile { target: String, path: String, reply: Responder },
+    DownloadFile {
+        target: String,
+        path: String,
+        reply: Responder,
+    },
     /// Replace/upload a remote file with the given content.
     UploadFile {
         target: String,
@@ -49,10 +62,7 @@ pub enum ApiRequest {
     },
     /// Collect the common Linux logs plus the configured extra sources
     /// (`collect.toml`) from the target; replies with one entry per source.
-    CollectLogs {
-        target: String,
-        reply: Responder,
-    },
+    CollectLogs { target: String, reply: Responder },
 }
 
 pub type Responder = std_mpsc::Sender<Value>;
@@ -67,6 +77,15 @@ pub fn url(info: &ApiInfo) -> String {
     format!("http://127.0.0.1:{}", info.port)
 }
 
+// [impl->req~rest-api-disabled-by-default~1]
+pub fn requested(cli_api: bool, api_env: Option<&str>, port_env: Option<&str>) -> bool {
+    cli_api
+        || api_env.is_some_and(|value| {
+            value.trim().eq_ignore_ascii_case("1") || value.trim().eq_ignore_ascii_case("true")
+        })
+        || port_env.is_some()
+}
+
 /// Load (or create) the bearer token.
 fn load_token() -> (String, std::path::PathBuf) {
     let path = config_dir().join("api_token");
@@ -76,7 +95,11 @@ fn load_token() -> (String, std::path::PathBuf) {
             return (token, path);
         }
     }
-    let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    let token = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     let _ = std::fs::write(&path, &token);
     (token, path)
@@ -105,9 +128,7 @@ pub fn start(ui_tx: std_mpsc::Sender<ApiRequest>) -> Option<ApiInfo> {
         }
     }
     let listener = listener?;
-    listener
-        .set_nonblocking(false)
-        .ok()?;
+    listener.set_nonblocking(false).ok()?;
     let token_for_thread = token.clone();
     std::thread::Builder::new()
         .name("aetherium-api".into())
@@ -275,11 +296,19 @@ fn handle_connection(
         return Ok(());
     }
     if request.path == "/health" {
-        write_json(&mut stream, 200, &json!({"ok": true, "service": "aetherium"}));
+        write_json(
+            &mut stream,
+            200,
+            &json!({"ok": true, "service": "aetherium"}),
+        );
         return Ok(());
     }
     if !authorized {
-        write_json(&mut stream, 401, &err("missing or invalid bearer token; see the api_token file"));
+        write_json(
+            &mut stream,
+            401,
+            &err("missing or invalid bearer token; see the api_token file"),
+        );
         return Ok(());
     }
 
@@ -334,7 +363,11 @@ fn handle_connection(
         }
         ("GET", "/files") => Some(ApiRequest::ListFiles {
             target: request.query.get("target").cloned().unwrap_or_default(),
-            path: request.query.get("path").cloned().unwrap_or_else(|| "/".into()),
+            path: request
+                .query
+                .get("path")
+                .cloned()
+                .unwrap_or_else(|| "/".into()),
             reply: tx,
         }),
         ("GET", "/file") => Some(ApiRequest::DownloadFile {
@@ -360,7 +393,11 @@ fn handle_connection(
     };
 
     let Some(forwarded) = forwarded else {
-        write_json(&mut stream, 404, &err("unknown route; GET / for the endpoint list"));
+        write_json(
+            &mut stream,
+            404,
+            &err("unknown route; GET / for the endpoint list"),
+        );
         return Ok(());
     };
     let ok = ui_tx.send(forwarded).is_ok();
@@ -439,4 +476,19 @@ fn docs(token: &str) -> Value {
             "Exec stdout/stderr are UTF-8 when valid, plus *_base64 for binary data."
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    // [utest->req~rest-api-disabled-by-default~1]
+    #[test]
+    fn rest_api_requires_an_explicit_opt_in() {
+        assert!(!super::requested(false, None, None));
+        assert!(!super::requested(false, Some("0"), None));
+        assert!(!super::requested(false, Some("false"), None));
+        assert!(super::requested(true, None, None));
+        assert!(super::requested(false, Some("1"), None));
+        assert!(super::requested(false, Some(" TRUE "), None));
+        assert!(super::requested(false, None, Some("48920")));
+    }
 }
