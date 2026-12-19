@@ -98,7 +98,7 @@ system-wide. aetherium also loads every `.ttf`/`.otf`/`.ttc` found in
 | piece | crate |
 |---|---|
 | UI framework | `gpui 0.2.2` (from Zed, x11 backend) |
-| SSH | `russh 0.63` (pure Rust) |
+| SSH | `russh 0.66` (pure Rust) |
 | SFTP | `russh-sftp 3.0` |
 | Terminal emulation | `alacritty_terminal 0.26` |
 | Async runtime | `tokio` (dedicated background thread) |
@@ -109,7 +109,7 @@ terminal grid lives behind a `FairMutex` with an atomic dirty flag polled at 16 
 
 ## Build & run
 
-Requirements: Rust ≥ 1.85 (stable). Each platform has a build script in
+Requirements: Rust ≥ 1.89 (stable). Each platform has a build script in
 `scripts/` that produces a release binary and a packaged artifact in `dist/`.
 The same scripts run in CI (`.github/workflows/build.yml`) on every push to
 `main`; pushing a `v*` tag additionally creates a GitHub release with all three
