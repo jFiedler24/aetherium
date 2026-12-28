@@ -1,0 +1,4 @@
+[advisories]
+# zbus 5.19.1 backports the unknown-header-field and unknown-flag fixes.
+# Remove this exception when RustSec marks the 5.19.1 release as patched.
+ignore = ["RUSTSEC-2026-0724"]

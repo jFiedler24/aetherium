@@ -99,7 +99,7 @@ system-wide. aetherium also loads every `.ttf`/`.otf`/`.ttc` found in
 |---|---|
 | UI framework | `gpui 0.2.2` (from Zed, x11 backend) |
 | SSH | `russh 0.66` (pure Rust) |
-| SFTP | `russh-sftp 3.0` |
+| SFTP | `russh-sftp 4.0` |
 | Terminal emulation | `alacritty_terminal 0.26` |
 | Async runtime | `tokio` (dedicated background thread) |
 

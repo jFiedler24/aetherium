@@ -39,8 +39,8 @@ const LOG_TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3f%:z";
 
 // [impl->req~detailed-log-timestamps~1]
 pub(crate) fn detailed_timestamp() -> String {
-    chrono::Local::now()
-        .format(LOG_TIMESTAMP_FORMAT)
+    jiff::ZonedDateTime::now()
+        .strftime(LOG_TIMESTAMP_FORMAT)
         .to_string()
 }
 
@@ -207,6 +207,16 @@ mod tests {
     // [utest->req~detailed-log-timestamps~1]
     #[test]
     fn every_diagnostic_line_has_the_same_detailed_timestamp() {
+        let timestamp = super::detailed_timestamp();
+        let timestamp_pattern = regex::Regex::new(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$",
+        )
+        .unwrap();
+        assert!(
+            timestamp_pattern.is_match(&timestamp),
+            "unexpected timestamp: {timestamp}"
+        );
+
         let formatted = super::format_log_lines(
             "2026-11-12T20:23:45.123+01:00",
             log::Level::Error,
